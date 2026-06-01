@@ -12,9 +12,35 @@ const SKILLS_REPO_PATH = process.env.SKILLS_REPO_PATH || path.join(__dirname, 's
 const GLOBAL_SKILLS_PATH = process.env.GLOBAL_SKILLS_PATH || path.join(os.homedir(), '.config', 'opencode', 'skill');
 
 // Middleware
-app.use(cors());
+// Restrict CORS to same-origin by default. Set CORS_ORIGIN to override (e.g. for
+// a separately-hosted frontend). Wide-open CORS would let any page in the browser
+// drive this local server.
+const corsOrigin = process.env.CORS_ORIGIN;
+app.use(cors(corsOrigin ? { origin: corsOrigin } : { origin: false }));
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
+
+/**
+ * Validate a skill identifier. Skill IDs map directly to directory names, so we
+ * reject anything that isn't a plain name to prevent path traversal
+ * (e.g. "../../etc"). Allowed: letters, digits, dot, dash, underscore.
+ */
+function isValidSkillId(id) {
+  return typeof id === 'string' && /^[a-zA-Z0-9._-]+$/.test(id) && id !== '.' && id !== '..';
+}
+
+/**
+ * Safely resolve a child path under a base directory, guaranteeing the result
+ * stays within base. Returns null if the resolved path escapes base.
+ */
+function resolveWithin(base, ...segments) {
+  const resolvedBase = path.resolve(base);
+  const target = path.resolve(resolvedBase, ...segments);
+  if (target !== resolvedBase && !target.startsWith(resolvedBase + path.sep)) {
+    return null;
+  }
+  return target;
+}
 
 /**
  * Parse SKILL.md frontmatter to extract name, description, category, and tags
@@ -199,9 +225,13 @@ app.get('/api/skills', async (req, res) => {
  */
 app.get('/api/skills/:name', async (req, res) => {
   try {
-    const skillPath = path.join(SKILLS_REPO_PATH, req.params.name);
+    if (!isValidSkillId(req.params.name)) {
+      return res.status(400).json({ success: false, error: 'Invalid skill name' });
+    }
 
-    if (!await fs.pathExists(skillPath)) {
+    const skillPath = resolveWithin(SKILLS_REPO_PATH, req.params.name);
+
+    if (!skillPath || !await fs.pathExists(skillPath)) {
       return res.status(404).json({ success: false, error: 'Skill not found' });
     }
 
@@ -269,24 +299,34 @@ app.post('/api/download', async (req, res) => {
       return res.status(400).json({ success: false, error: 'destination is required' });
     }
 
-    const sourcePath = path.join(SKILLS_REPO_PATH, skillId);
+    if (!isValidSkillId(skillId)) {
+      return res.status(400).json({ success: false, error: 'Invalid skillId' });
+    }
 
-    if (!await fs.pathExists(sourcePath)) {
+    const sourcePath = resolveWithin(SKILLS_REPO_PATH, skillId);
+
+    if (!sourcePath || !await fs.pathExists(sourcePath)) {
       return res.status(404).json({ success: false, error: 'Skill not found' });
     }
 
     let destPath;
     if (destination === 'global') {
-      destPath = path.join(GLOBAL_SKILLS_PATH, skillId);
+      destPath = resolveWithin(GLOBAL_SKILLS_PATH, skillId);
     } else if (destination === 'project') {
       if (!projectPath) {
         return res.status(400).json({ success: false, error: 'projectPath is required for project destination' });
       }
       // Expand ~ to home directory
       const expandedProjectPath = projectPath.replace(/^~/, os.homedir());
-      destPath = path.join(expandedProjectPath, '.opencode', 'skill', skillId);
+      const projectSkillsRoot = path.join(expandedProjectPath, '.opencode', 'skill');
+      destPath = resolveWithin(projectSkillsRoot, skillId);
     } else {
       return res.status(400).json({ success: false, error: 'Invalid destination' });
+    }
+
+    // resolveWithin returns null if skillId tried to escape the destination root.
+    if (!destPath) {
+      return res.status(400).json({ success: false, error: 'Invalid skillId' });
     }
 
     // Ensure destination directory exists
